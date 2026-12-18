@@ -16,7 +16,10 @@
 // SMART COCKPIT V4 UI - ESP32-C3 Super Mini + GC9A01 round 240x240
 // V2 BLE UUIDs are retained. New phone payloads:
 // STATUS: BAT=85;TIME=09:41:20;TEMP=31.5;WA=EL Tech|Piye bolo, mening poraa, josjis to?
-// NAV:    NAV=ON / NAV=OFF  (GPS telemetry mode)
+// NAV:    NAV=ON;LAT=..;LON=..;SPD=..;HDG=..;DIR=LEFT;MANEUVER=TURN_LEFT;
+//         DIST=250m;ROAD=Jl. Merdeka;ETA=12m;REMAIN=4200m;ARRIVE=20.11;
+//         NEXT=TURN_RIGHT;NEXTDIST=800m   (manoeuvre fields describe the
+//         upcoming turn; NEXT is the one after it, when within 1 km)
 
 #define TFT_MOSI 6
 #define TFT_SCLK 4
@@ -68,7 +71,6 @@ public:
 };
 
 LGFX tft;
-LGFX_Sprite roadSprite(&tft);
 LGFX_Sprite dashboardSprite(&tft);
 LGFX_Sprite pacmanPatchSprite(&tft);
 volatile bool bleConnected = false, bluetoothDirty = false, newStatusReceived = false, newNavigationReceived = false;
@@ -77,12 +79,12 @@ char pendingStatus[160] = "", pendingNavigation[260] = "";
 bool phoneTimeValid = false, mapsActive = false;
 int phoneHour = 0, phoneMinute = 0, phoneSecond = 0, phoneBattery = -1;
 unsigned long lastPhoneTimeMillis = 0, whatsappUntil = 0;
-unsigned long lastRoadScroll = 0;
-int roadScroll = 0;
 float phoneTemperature = -1000.0f;
 char navigationText[96] = "READY";
 char mapDirection[20] = "", mapDistance[24] = "", mapRoad[64] = "";
 char mapManeuver[20] = "", mapEta[24] = "";
+char mapArrive[8] = "", mapNextManeuver[20] = "";
+int mapRemainMeters = -1, mapNextDistMeters = -1;
 int mapDistMeters = -1;
 float mapDistRawM = 0.0f;
 // --- Live navigation state fed from the phone (real GPS + compass) ---
@@ -712,8 +714,11 @@ unsigned long whatsappDurationFor(const char* message) {
 #define C_MAP_RD   0xFFFF   // white road
 #define C_MAP_CAS  0xCD1B   // road casing
 #define C_MAP_WAT  0x861B   // water
-#define C_CARD     0xFE08   // Google Maps guidance orange / amber
-#define C_FOOTER   0x8046   // dark magenta footer bar
+#define C_BANNER   0x1C07   // Google Maps guidance green #188038
+#define C_BANNER_SUB 0xE7BD // pale green sub-text #E6F4EA
+#define C_BANNER_DIM 0x9E94 // dimmed icon green while pulsing
+#define C_PILL_TEXT 0x3A08  // #3C4043
+#define C_PILL_MUTED 0x8431 // #80868B
 
 // Manoeuvre vocabulary (also understood by the Android app and manual BLE tests).
 const char* const MAP_MANEUVER_KEYS[] = {
@@ -760,13 +765,38 @@ void parseDistanceMeters(const char* text, int* outMeters, float* outRaw) {
   *outMeters = (int)(meters + 0.5f);
 }
 
+void formatDistanceMeters(int meters, char* buf, size_t size) {
+  if (meters < 0) { snprintf(buf, size, "--"); return; }
+  if (meters >= 1000) snprintf(buf, size, "%d,%d km", meters / 1000, (meters % 1000) / 100);
+  else snprintf(buf, size, "%d m", ((meters + 5) / 10) * 10);
+}
+
 const char* distanceText() {
-  if (mapDistance[0]) return mapDistance;
-  if (mapDistMeters < 0) return "—";
   static char buf[24];
-  if (mapDistMeters >= 1000) snprintf(buf, sizeof(buf), "%.1f km", mapDistMeters / 1000.0f);
-  else snprintf(buf, sizeof(buf), "%d m", mapDistMeters);
-  return buf;
+  if (mapDistMeters >= 0) { formatDistanceMeters(mapDistMeters, buf, sizeof(buf)); return buf; }
+  if (mapDistance[0]) return mapDistance;
+  return "--";
+}
+
+// "12m" -> "12 mnt"; "1j 5m" stays as sent by the phone.
+const char* etaText() {
+  static char buf[24];
+  if (!mapEta[0]) return "";
+  const size_t len = strlen(mapEta);
+  if (mapEta[len - 1] == 'm' && strchr(mapEta, 'j') == nullptr) {
+    snprintf(buf, sizeof(buf), "%.*s mnt", (int)(len - 1), mapEta);
+    return buf;
+  }
+  return mapEta;
+}
+
+const char* nextManeuverWord() {
+  if (strstr(mapNextManeuver, "UTURN")) return "putar balik";
+  if (strstr(mapNextManeuver, "LEFT")) return "kiri";
+  if (strstr(mapNextManeuver, "RIGHT")) return "kanan";
+  if (strcmp(mapNextManeuver, "ROUNDABOUT") == 0) return "bundaran";
+  if (strcmp(mapNextManeuver, "ARRIVE") == 0) return "tiba";
+  return "lurus";
 }
 
 
@@ -779,10 +809,11 @@ void drawArrowHead(float tipX, float tipY, float dx, float dy, float size, uint1
                    (int)(tipX - dx * size - px * size * 0.75f), (int)(tipY - dy * size - py * size * 0.75f), color);
 }
 
-// Draw a small but recognisable Google Maps style manoeuvre icon inside the
-// 52x52 guidance card; (cx, cy) is the card centre, scale ~ 1 = 48 px tall.
+// Draw a white Google Maps style manoeuvre icon on the green banner;
+// (cx, cy) is the icon centre, scale ~ 1 = 48 px tall. blinkOn=false draws
+// it dimmed for the gentle pulse near a turn.
 void drawManeuverIcon(int cx, int cy, const char* man, bool blinkOn) {
-  const uint16_t col = C_BLACK;
+  const uint16_t col = blinkOn ? C_WHITE : C_BANNER_DIM;
   const int top = cy - 17, bot = cy + 18;
   auto upArrow = [&](int x, int yBase, int yTip, int w) {
     tft.fillRect(x - w / 2, yTip + 2, w, yBase - yTip, col);
@@ -802,7 +833,7 @@ void drawManeuverIcon(int cx, int cy, const char* man, bool blinkOn) {
     // Map pin.
     tft.fillCircle(cx, cy - 7, 11, col);
     tft.fillTriangle(cx - 10, cy - 1, cx + 10, cy - 1, cx, cy + 19, col);
-    tft.fillCircle(cx, cy - 7, 5, C_CARD);
+    tft.fillCircle(cx, cy - 7, 5, C_BANNER);
     tft.fillCircle(cx, cy - 7, 2, col);
   } else if (strcmp(key, "MERGE") == 0 || strcmp(key, "STRAIGHT") == 0) {
     upArrow(cx, bot, top, 9);
@@ -815,8 +846,8 @@ void drawManeuverIcon(int cx, int cy, const char* man, bool blinkOn) {
     tft.fillRect(cx + 8, cy - 4, 5, 23, col);
     tft.fillCircle(cx, cy - 4, 10, col);
     tft.fillRect(cx - 9, cy - 4, 4, 13, col);
-    tft.fillCircle(cx - 1, cy - 4, 4, C_CARD);
-    tft.fillRect(cx - 4, cy - 4, 10, 23, C_CARD);
+    tft.fillCircle(cx - 1, cy - 4, 4, C_BANNER);
+    tft.fillRect(cx - 4, cy - 4, 10, 23, C_BANNER);
     tft.fillRect(cx - 9, cy - 4, 5, 14, col);
     drawArrowHead(cx - 7.0f, cy + 16.0f, 0.0f, 1.0f, 8.0f, col);
   } else if (strcmp(key, "TURN_LEFT") == 0 || strcmp(key, "SLIGHT_LEFT") == 0 || strcmp(key, "SHARP_LEFT") == 0 || strcmp(key, "KEEP_LEFT") == 0 || strcmp(key, "EXIT_LEFT") == 0 || strcmp(key, "RAMP_LEFT") == 0) {
@@ -875,33 +906,36 @@ void drawManeuverIcon(int cx, int cy, const char* man, bool blinkOn) {
   } else {
     upArrow(cx, bot, top, 9);
   }
-  (void)left; (void)blinkOn;
+  (void)left;
 }
 
-// The fallback GPS view reports the phone's GPS track bearing as a number;
-// it does not draw a simulated navigation arrow.
-void drawLiveCompass() {
-  char heading[20];
-  if (navHeading >= 0) snprintf(heading, sizeof(heading), "GPS ARAH %d deg", (int)lroundf(navHeading));
-  else strcpy(heading, "GPS ARAH --");
-  tft.setFont(&fonts::Font2); tft.setTextDatum(MC_DATUM); tft.setTextSize(1);
-  tft.setTextColor(C_BLACK);
-  tft.drawString(heading, 177, 39);
-}
-
-// Real speed readout (km/h) from the phone's GPS speed; shows '--' when unknown.
+// Speed readout in a small white circle, bottom-left (design V2).
 void drawLiveSpeed() {
   char buf[12];
   if (navSpeedKmh >= 0) snprintf(buf, sizeof(buf), "%d", (int)lroundf(navSpeedKmh));
   else strcpy(buf, "--");
-  tft.fillRoundRect(28, 20, 46, 34, 10, C_WHITE);
+  tft.fillCircle(36, 176, 20, C_WHITE);
   tft.setFont(&fonts::FreeSansBold12pt7b);
   tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(C_BLACK); tft.setTextSize(1);
-  tft.drawString(buf, 51, 34);
+  tft.setTextColor(C_PILL_TEXT); tft.setTextSize(1);
+  tft.drawString(buf, 36, 171);
   tft.setFont(&fonts::Font2);
-  tft.setTextColor(C_MUTED);
-  tft.drawString("km/h", 51, 49);
+  tft.setTextColor(C_PILL_MUTED);
+  tft.drawString("km/h", 36, 186);
+}
+
+// Road name for the banner: shorten "Jalan" and trim at a word boundary so it
+// never clips mid-word the way the competitor listing does.
+void bannerRoadText(char* out, size_t size) {
+  const char* road = mapRoad[0] ? mapRoad : "Menunggu arahan HP";
+  if (strncmp(road, "Jalan ", 6) == 0) snprintf(out, size, "Jl. %s", road + 6);
+  else snprintf(out, size, "%s", road);
+  tft.setFont(&fonts::FreeSans9pt7b);
+  while (strlen(out) > 4 && tft.textWidth(out) > 118) {
+    char* space = strrchr(out, ' ');
+    if (!space || space == out) { out[strlen(out) - 1] = 0; continue; }
+    *space = 0;
+  }
 }
 
 void drawMaps() {
@@ -914,70 +948,68 @@ void drawMaps() {
   if (!mapFrameDrawn) {
     tft.fillScreen(C_MAP_BG);
     if (!navLive) {
-      tft.setFont(&fonts::Font2); tft.setTextDatum(MC_DATUM); tft.setTextSize(1);
-      tft.setTextColor(C_BLACK);
-      tft.drawString("MENUNGGU GPS HP…", 120, 150);
+      tft.setFont(&fonts::FreeSans9pt7b); tft.setTextDatum(MC_DATUM); tft.setTextSize(1);
+      tft.setTextColor(C_PILL_TEXT);
+      tft.drawString("Menunggu GPS HP", 120, 150);
     }
   }
-  drawLiveCompass();
-  drawLiveSpeed();
-  tft.setFont(&fonts::Font2); tft.setTextDatum(MC_DATUM); tft.setTextSize(1);
-  tft.setTextColor(C_BLACK); tft.drawString("GPS HP", 120, 33);
 
-  // Keep a compact turn overlay so the real OSM frame remains visible.
-  int cardX = mapFrameDrawn ? 26 : 22;
-  int cardY = 46;
-  int cardW = mapFrameDrawn ? 188 : 196;
-  int cardH = mapFrameDrawn ? 66 : 96;
-  int iconSize = mapFrameDrawn ? 42 : 54;
-  tft.fillRoundRect(cardX, cardY, cardW, cardH, 14, C_CARD);
-  tft.fillRoundRect(cardX + 8, cardY + 8, iconSize, iconSize, 10, mapArrowVisible ? C_WHITE : 0xFE80);
+  // --- Guidance banner (green, design V2): arrow + distance + road ---
+  tft.fillRoundRect(28, 16, 184, 60, 14, C_BANNER);
   if (mapManeuver[0] || mapDirection[0])
-    drawManeuverIcon(cardX + 8 + iconSize / 2, cardY + 8 + iconSize / 2, mapManeuver[0] ? mapManeuver : mapDirection, mapArrowVisible);
-  tft.setFont(&fonts::FreeSansBold12pt7b);
+    drawManeuverIcon(56, 46, mapManeuver[0] ? mapManeuver : mapDirection, mapArrowVisible);
   tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(C_BLACK);
   tft.setTextSize(1);
-  int textX = mapFrameDrawn ? 82 : 92;
-  tft.drawString(distanceText(), textX, mapFrameDrawn ? 64 : 66);
-  tft.setFont(&fonts::FreeSansBold9pt7b);
-  tft.drawString(maneuverLabel(), textX, mapFrameDrawn ? 82 : 86);
-  const char* road = mapRoad[0] ? mapRoad : "Menunggu arahan HP";
-  char hint[40];
-  snprintf(hint, sizeof(hint), "%s", road);
-  tft.setFont(&fonts::Font2);
-  tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(C_BLACK);
-  tft.setTextSize(1);
-  while (strlen(hint) > 1 && tft.textWidth(hint) > (mapFrameDrawn ? 124 : 104)) hint[strlen(hint) - 1] = 0;
-  if (mapFrameDrawn) tft.setTextDatum(ML_DATUM);
-  tft.drawString(hint, mapFrameDrawn ? 82 : 104, mapFrameDrawn ? 101 : 107);
-  if (mapEta[0]) {
-    tft.fillRoundRect(mapFrameDrawn ? 145 : 140, mapFrameDrawn ? 88 : 122, 70, 16, 8, 0xFE80);
-    tft.setFont(&fonts::Font2); tft.setTextColor(C_BLACK);
-    tft.setTextDatum(ML_DATUM);
-    tft.drawString(mapEta, mapFrameDrawn ? 150 : 145, mapFrameDrawn ? 96 : 130);
+  tft.setFont(&fonts::FreeSansBold18pt7b);
+  tft.setTextColor(C_WHITE);
+  tft.drawString(distanceText(), 84, 37);
+  char road[48];
+  bannerRoadText(road, sizeof(road));
+  tft.setFont(&fonts::FreeSans9pt7b);
+  tft.setTextColor(C_BANNER_SUB);
+  tft.drawString(road, 84, 61);
+
+  // --- Chip for the manoeuvre after this one, when it follows within 1 km ---
+  if (mapNextManeuver[0] && mapNextDistMeters > 0 && mapNextDistMeters <= 1000) {
+    char chip[40], nextDist[16];
+    formatDistanceMeters(mapNextDistMeters, nextDist, sizeof(nextDist));
+    snprintf(chip, sizeof(chip), "Lalu %s - %s", nextManeuverWord(), nextDist);
+    tft.setFont(&fonts::Font2);
+    int chipW = tft.textWidth(chip) + 20;
+    tft.fillRoundRect(120 - chipW / 2, 82, chipW, 20, 10, C_WHITE);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_PILL_TEXT);
+    tft.drawString(chip, 120, 92);
   }
 
-  // --- Footer bar (dark magenta) with road ticker ---
-  tft.fillRoundRect(14, 168, 212, 28, 12, C_FOOTER);
-  updateMapRoadTicker(true);
-}
+  drawLiveSpeed();
 
-void updateMapRoadTicker(bool reset) {
-  if (screenMode != MAPS) return;
-  if (reset) roadScroll = 0;
-  roadSprite.fillSprite(C_FOOTER);
-  roadSprite.setTextDatum(ML_DATUM);
-  roadSprite.setTextSize(1);
-  roadSprite.setTextColor(C_WHITE, C_FOOTER);
-  roadSprite.setFont(&fonts::FreeSansBold9pt7b);
-  const char* road = mapRoad[0] ? mapRoad : "MENUNGGU ARAHAN HP";
-  int width = roadSprite.textWidth(road);
-  int x = 8 - roadScroll;
-  roadSprite.drawString(road, x, 13);
-  if (width > 192) roadSprite.drawString(road, x + width + 28, 13);
-  roadSprite.pushSprite(20, 171);
+  // --- Bottom pill: duration, remaining distance, arrival clock ---
+  const char* eta = etaText();
+  if (eta[0] || mapRemainMeters >= 0 || mapArrive[0]) {
+    char remain[16] = "";
+    if (mapRemainMeters >= 0) formatDistanceMeters(mapRemainMeters, remain, sizeof(remain));
+    char rest[40] = "";
+    if (remain[0] && mapArrive[0]) snprintf(rest, sizeof(rest), " - %s - %s", remain, mapArrive);
+    else if (remain[0]) snprintf(rest, sizeof(rest), " - %s", remain);
+    else if (mapArrive[0]) snprintf(rest, sizeof(rest), " - %s", mapArrive);
+    tft.fillRoundRect(62, 200, 148, 28, 14, C_WHITE);
+    tft.setFont(&fonts::FreeSansBold9pt7b);
+    const int etaW = eta[0] ? tft.textWidth(eta) : 0;
+    tft.setFont(&fonts::Font2);
+    const int restW = tft.textWidth(rest);
+    int x = 136 - (etaW + restW) / 2;
+    tft.setTextDatum(ML_DATUM);
+    if (eta[0]) {
+      tft.setFont(&fonts::FreeSansBold9pt7b);
+      tft.setTextColor(C_BANNER);
+      tft.drawString(eta, x, 214);
+      x += etaW;
+    }
+    tft.setFont(&fonts::Font2);
+    tft.setTextColor(C_PILL_TEXT);
+    tft.drawString(rest, x, 214);
+  }
 }
 
 void updateMapsAnimation() {
@@ -997,23 +1029,24 @@ void updateMapsAnimation() {
     drawMaps();
     return;
   }
-  const bool turnWarning = strcmp(mapDirection, "LEFT") == 0 ||
+  const bool turnWarning = strstr(mapManeuver, "TURN") != nullptr ||
+                           strstr(mapManeuver, "SHARP") != nullptr ||
+                           strstr(mapManeuver, "UTURN") != nullptr ||
+                           strcmp(mapDirection, "LEFT") == 0 ||
                            strcmp(mapDirection, "RIGHT") == 0 ||
-                           strcmp(mapDirection, "UTURN") == 0 ||
-                           strstr(mapManeuver, "TURN") != nullptr ||
-                           strstr(mapManeuver, "UTURN") != nullptr;
-  if (!turnWarning) {
+                           strcmp(mapDirection, "UTURN") == 0;
+  // Gentle pulse only in the last 50 m before the turn (design V2).
+  if (!turnWarning || mapDistMeters < 0 || mapDistMeters > 50) {
     if (!mapArrowVisible) { mapArrowVisible = true; drawMaps(); }
     return;
   }
   const unsigned long now = millis();
-  if (now - lastMapArrowBlink >= 320UL) {
+  if (now - lastMapArrowBlink >= 450UL) {
     lastMapArrowBlink = now;
     mapArrowVisible = !mapArrowVisible;
-    // Redraw only the 54x54 icon box inside the guidance card so the turn
-    // icon pulses without tearing the whole map.
-    tft.fillRoundRect(30, 54, 54, 54, 10, mapArrowVisible ? C_WHITE : 0xFE80);
-    drawManeuverIcon(57, 81, mapManeuver[0] ? mapManeuver : mapDirection, mapArrowVisible);
+    // Redraw only the icon area of the banner so the map does not tear.
+    tft.fillRect(34, 22, 44, 48, C_BANNER);
+    drawManeuverIcon(56, 46, mapManeuver[0] ? mapManeuver : mapDirection, mapArrowVisible);
   }
 }
 // Idle screens (wallpaper and Nailong) are shown only while the phone is
@@ -1198,6 +1231,8 @@ void processNav(char* data) {
   bool isMapCommand = strncmp(data, "MAP=", 4) == 0 || strncmp(data, "DIR=", 4) == 0 ||
                       strncmp(data, "DIST=", 5) == 0 || strncmp(data, "ROAD=", 5) == 0 ||
                       strncmp(data, "MANEUVER=", 9) == 0 || strncmp(data, "ETA=", 4) == 0 ||
+                      strncmp(data, "REMAIN=", 7) == 0 || strncmp(data, "ARRIVE=", 7) == 0 ||
+                      strncmp(data, "NEXT=", 5) == 0 || strncmp(data, "NEXTDIST=", 9) == 0 ||
                       strncmp(data, "NAV=", 4) == 0 || strncmp(data, "LAT=", 4) == 0 ||
                       strncmp(data, "LON=", 4) == 0 || strncmp(data, "SPD=", 4) == 0 ||
                       strncmp(data, "HDG=", 4) == 0 || strncmp(data, "ACC=", 4) == 0;
@@ -1206,12 +1241,19 @@ void processNav(char* data) {
     if (mapsActive) { mapsActive=false; displayChanged=true; }
     if (displayChanged && screenMode != WHATSAPP) drawDashboard(); return;
   }
+  // A full NAV=ON payload omits NEXT/REMAIN/ARRIVE when they no longer apply;
+  // clear stale values instead of showing the previous route's chip/pill.
+  if (strncmp(data, "NAV=ON", 6) == 0) {
+    if (!strstr(data, ";NEXT=")) { mapNextManeuver[0] = 0; mapNextDistMeters = -1; }
+    if (!strstr(data, ";REMAIN=")) mapRemainMeters = -1;
+    if (!strstr(data, ";ARRIVE=")) mapArrive[0] = 0;
+  }
   char* token = strtok(data, ";");
   while (token) {
     if (strcmp(token, "MAP=ON") == 0 && !mapsActive) { mapsActive = true; displayChanged = true; }
     else if (strcmp(token, "MAP=OFF") == 0 && mapsActive) { mapsActive = false; displayChanged = true; }
     else if (strcmp(token, "NAV=ON") == 0) { if (!navLive) { navLive = true; mapsActive = true; displayChanged = true; } }
-    else if (strcmp(token, "NAV=OFF") == 0) { if (navLive || mapsActive) { navLive = false; mapsActive = false; displayChanged = true; } }
+    else if (strcmp(token, "NAV=OFF") == 0) { if (navLive || mapsActive) { navLive = false; mapsActive = false; displayChanged = true; } mapManeuver[0] = 0; mapRoad[0] = 0; mapEta[0] = 0; mapArrive[0] = 0; mapNextManeuver[0] = 0; mapDistMeters = -1; mapRemainMeters = -1; mapNextDistMeters = -1; }
     else if (strncmp(token, "LAT=", 4) == 0) { double v = atof(token + 4); if (v != navLat) { navLat = v; lastNavFixMillis = millis(); mapsActive = true; displayChanged = true; mapRedrawPending = true; } }
     else if (strncmp(token, "LON=", 4) == 0) { double v = atof(token + 4); if (v != navLon) { navLon = v; lastNavFixMillis = millis(); mapsActive = true; displayChanged = true; mapRedrawPending = true; } }
     else if (strncmp(token, "SPD=", 4) == 0) { float v = strtof(token + 4, nullptr); if (v != navSpeedKmh) { navSpeedKmh = v; lastNavFixMillis = millis(); mapsActive = true; displayChanged = true; mapRedrawPending = true; } }
@@ -1222,6 +1264,10 @@ void processNav(char* data) {
     else if (strncmp(token, "ROAD=", 5) == 0 && strcmp(mapRoad, token+5) != 0) { strncpy(mapRoad, token+5, sizeof(mapRoad)-1); mapRoad[sizeof(mapRoad)-1]=0; mapsActive = true; displayChanged = true; }
     else if (strncmp(token, "MANEUVER=", 9) == 0 && strcmp(mapManeuver, token+9) != 0) { strncpy(mapManeuver, token+9, sizeof(mapManeuver)-1); mapManeuver[sizeof(mapManeuver)-1]=0; mapsActive = true; displayChanged = true; }
     else if (strncmp(token, "ETA=", 4) == 0 && strcmp(mapEta, token+4) != 0) { strncpy(mapEta, token+4, sizeof(mapEta)-1); mapEta[sizeof(mapEta)-1]=0; mapsActive = true; displayChanged = true; }
+    else if (strncmp(token, "REMAIN=", 7) == 0) { int v; float raw; parseDistanceMeters(token + 7, &v, &raw); if (v != mapRemainMeters) { mapRemainMeters = v; mapsActive = true; displayChanged = true; } }
+    else if (strncmp(token, "ARRIVE=", 7) == 0 && strcmp(mapArrive, token+7) != 0) { strncpy(mapArrive, token+7, sizeof(mapArrive)-1); mapArrive[sizeof(mapArrive)-1]=0; mapsActive = true; displayChanged = true; }
+    else if (strncmp(token, "NEXTDIST=", 9) == 0) { int v; float raw; parseDistanceMeters(token + 9, &v, &raw); if (v != mapNextDistMeters) { mapNextDistMeters = v; mapsActive = true; displayChanged = true; } }
+    else if (strncmp(token, "NEXT=", 5) == 0 && strcmp(mapNextManeuver, token+5) != 0) { strncpy(mapNextManeuver, token+5, sizeof(mapNextManeuver)-1); mapNextManeuver[sizeof(mapNextManeuver)-1]=0; mapsActive = true; displayChanged = true; }
     token = strtok(nullptr, ";");
   }
   if (displayChanged && screenMode != WHATSAPP) refreshScreen();
@@ -1236,8 +1282,6 @@ void processBLEData() {
 void setup() {
   Serial.begin(115200); tft.init(); tft.setRotation(0);
   playBootAnimation();
-  roadSprite.setColorDepth(16);
-  if (!roadSprite.createSprite(200, 26)) { Serial.println("Road sprite allocation failed"); }
   // An 8-bit 240x240 canvas needs ~58 KB instead of ~115 KB.  This leaves
   // headroom for BLE and LittleFS on ESP32-C3 boards without PSRAM.
   dashboardSprite.setColorDepth(8);
@@ -1268,13 +1312,6 @@ void loop() {
   updateDashboardAnimation();
   updateMapsAnimation();
   updateIdleVisual();
-  if (screenMode == MAPS && millis() - lastRoadScroll >= 50UL) {
-    lastRoadScroll = millis();
-    const char* road = mapRoad[0] ? mapRoad : "MENUNGGU ARAHAN HP";
-    roadScroll++;
-    if (roadScroll > roadSprite.textWidth(road) + 28) roadScroll = 0;
-    updateMapRoadTicker(false);
-  }
   delay(2);
 }
 

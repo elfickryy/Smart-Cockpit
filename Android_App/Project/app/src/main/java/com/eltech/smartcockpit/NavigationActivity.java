@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.location.Location;
 import android.location.LocationListener;
@@ -31,6 +32,8 @@ import org.maplibre.android.maps.MapLibreMap;
 import org.maplibre.android.maps.MapView;
 import org.maplibre.android.maps.OnMapReadyCallback;
 import org.maplibre.android.maps.Style;
+import org.maplibre.android.annotations.Icon;
+import org.maplibre.android.annotations.IconFactory;
 import org.maplibre.android.annotations.Marker;
 import org.maplibre.android.annotations.MarkerOptions;
 import org.maplibre.android.annotations.Polyline;
@@ -43,6 +46,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,7 +63,9 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
     private LatLng destination;
     private Marker destinationMarker;
     private Marker positionMarker;
+    private Polyline routeCasing;
     private Polyline routeLine;
+    private Icon positionIcon;
     private TextView instruction;
     private Button startButton;
     private boolean navigating;
@@ -76,7 +83,7 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
         @Override public void run() {
             if (!navigating || !activityVisible) return;
             requestMapFrame();
-            mainHandler.postDelayed(this, 12_000L);
+            mainHandler.postDelayed(this, 3_000L);
         }
     };
 
@@ -125,12 +132,12 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
 
     @Override public void onMapReady(MapLibreMap ready) {
         map = ready;
-        map.setStyle(new Style.Builder().fromUri("https://tiles.openfreemap.org/styles/liberty"), style -> {
+        map.setStyle(new Style.Builder().fromUri("https://tiles.openfreemap.org/styles/positron"), style -> {
             if (current != null) {
                 map.setCameraPosition(new CameraPosition.Builder().target(new LatLng(current.getLatitude(), current.getLongitude())).zoom(15).build());
                 cameraCentered = true;
             }
-            if (current != null) positionMarker = map.addMarker(new MarkerOptions().position(new LatLng(current.getLatitude(), current.getLongitude())).title("Posisi GPS HP"));
+            if (current != null) ensurePositionMarker(new LatLng(current.getLatitude(), current.getLongitude()));
             map.addOnMapLongClickListener(point -> { setDestination(point); return true; });
             map.addOnMapClickListener(point -> { if (!navigating) setDestination(point); return true; });
         });
@@ -146,7 +153,6 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
     }
 
     private void requestRoute() {
-        if (navigating) { stopNavigation(); return; }
         if (destination == null) { toast("Ketuk peta untuk memilih tujuan"); return; }
         if (current == null) { toast("Menunggu lokasi GPS HP"); return; }
         if (routeLoading) return;
@@ -183,14 +189,17 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
     private void applyRoute(List<LatLng> line, List<Step> parsed) {
         routeLoading = false; startButton.setEnabled(true);
         if (map == null || line.isEmpty() || parsed.isEmpty()) { instruction.setText("Tidak ada rute jalan untuk tujuan ini"); return; }
+        if (routeCasing != null) map.removePolyline(routeCasing);
         if (routeLine != null) map.removePolyline(routeLine);
-        routeLine = map.addPolyline(new PolylineOptions().addAll(line).color(Color.rgb(30, 120, 255)).width(6));
+        // Wide casing + blue core: the snapshot is downscaled to 240 px for the
+        // cockpit, so phone-scale widths would shrink to a hairline there.
+        routeCasing = map.addPolyline(new PolylineOptions().addAll(line).color(Color.WHITE).width(26));
+        routeLine = map.addPolyline(new PolylineOptions().addAll(line).color(Color.rgb(26, 115, 232)).width(18));
         steps = parsed; activeStep = 0; offRouteFixes = 0; navigating = true;
         startButton.setText("Hentikan navigasi");
-        map.animateCamera(org.maplibre.android.camera.CameraUpdateFactory.newLatLngZoom(new LatLng(current.getLatitude(), current.getLongitude()), 15));
         updateGuidance(current, true);
         mainHandler.removeCallbacks(mapFrameTicker);
-        mainHandler.postDelayed(mapFrameTicker, 1800L);
+        mainHandler.postDelayed(mapFrameTicker, 1200L);
     }
 
     @Override public void onLocationChanged(Location location) {
@@ -198,11 +207,44 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
         current = location;
         if (map != null && map.getStyle() != null) {
             LatLng position = new LatLng(location.getLatitude(), location.getLongitude());
-            if (positionMarker == null) positionMarker = map.addMarker(new MarkerOptions().position(position).title("Posisi GPS HP"));
-            else positionMarker.setPosition(position);
+            ensurePositionMarker(position);
             if (!cameraCentered) { map.animateCamera(org.maplibre.android.camera.CameraUpdateFactory.newLatLngZoom(position, 15)); cameraCentered = true; }
         }
         if (navigating) updateGuidance(location, false);
+    }
+
+    private void ensurePositionMarker(LatLng position) {
+        if (map == null) return;
+        if (positionMarker == null) {
+            positionMarker = map.addMarker(new MarkerOptions().position(position)
+                    .icon(positionIcon()).title("Posisi GPS HP"));
+        } else {
+            positionMarker.setPosition(position);
+        }
+    }
+
+    /** Blue navigation puck in a white ring, large enough to survive the 240 px snapshot. */
+    private Icon positionIcon() {
+        if (positionIcon != null) return positionIcon;
+        int size = dp(72);
+        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        float center = size / 2f;
+        paint.setColor(Color.argb(70, 0, 0, 0));
+        canvas.drawCircle(center, center + dp(2), dp(17), paint);
+        paint.setColor(Color.WHITE);
+        canvas.drawCircle(center, center, dp(17), paint);
+        paint.setColor(Color.rgb(26, 115, 232));
+        Path arrow = new Path();
+        arrow.moveTo(center, center - dp(12));
+        arrow.lineTo(center + dp(9), center + dp(10));
+        arrow.lineTo(center, center + dp(5));
+        arrow.lineTo(center - dp(9), center + dp(10));
+        arrow.close();
+        canvas.drawPath(arrow, paint);
+        positionIcon = IconFactory.getInstance(this).fromBitmap(bitmap);
+        return positionIcon;
     }
 
     private void updateGuidance(Location fix, boolean force) {
@@ -213,35 +255,91 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
         if (crossTrack > 70) offRouteFixes++; else offRouteFixes = 0;
         if (offRouteFixes >= 3 && now - lastRerouteAt > 20_000L) {
             offRouteFixes = 0; lastRerouteAt = now;
-            instruction.setText("Keluar dari rute • menghitung ulang…");
+            instruction.setText("Keluar dari rute \u2022 menghitung ulang\u2026");
             requestRoute();
         }
+        // Remaining distance along the step being driven = distance to the NEXT
+        // manoeuvre (the start of steps[activeStep + 1]).
         double distance = step.distanceTo(fix);
         while (distance < 22 && activeStep < steps.size() - 1) {
             activeStep++;
             step = steps.get(activeStep);
             distance = step.distanceTo(fix);
         }
-        if (step.isArrival && distance < 35) { instruction.setText("Tiba di tujuan"); sendNav("NAV=OFF"); navigating = false; startButton.setText("Pilih tujuan baru"); return; }
-        String road = step.name.isEmpty() ? "Jalan" : step.name;
-        String cue = step.instruction + " • " + distanceLabel(distance) + (road.isEmpty() ? "" : " • " + road);
-        instruction.setText(cue);
+        Step next = activeStep + 1 < steps.size() ? steps.get(activeStep + 1) : null;
+        Step afterNext = activeStep + 2 < steps.size() ? steps.get(activeStep + 2) : null;
+        boolean arriving = (next != null && next.isArrival && distance < 35)
+                || (next == null && step.isArrival && distance < 35);
+        if (arriving) {
+            instruction.setText("Tiba di tujuan");
+            sendNav("NAV=OFF");
+            navigating = false;
+            mainHandler.removeCallbacks(mapFrameTicker);
+            startButton.setText("Pilih tujuan baru");
+            return;
+        }
+        // Banner/payload describe the upcoming manoeuvre, not the one just passed.
+        Step guidance = next != null ? next : step;
+        String road = guidance.name.isEmpty()
+                ? (guidance.isArrival ? "Tujuan" : (step.name.isEmpty() ? "Jalan" : step.name))
+                : guidance.name;
+        instruction.setText(guidance.instruction + " \u2022 " + distanceLabel(distance) + " \u2022 " + road);
         if (force || now - lastBleAt >= 1000) {
             lastBleAt = now;
             int speed = fix.hasSpeed() ? Math.round(fix.getSpeed() * 3.6f) : -1;
             int heading = fix.hasBearing() && fix.hasSpeed() && fix.getSpeed() > 1 ? Math.round(fix.getBearing()) : -1;
             long eta = estimateRemainingSeconds(distance);
-            String payload = String.format(Locale.US,
-                    "NAV=ON;LAT=%.6f;LON=%.6f;SPD=%d;HDG=%d;ACC=%d;DIR=%s;MANEUVER=%s;DIST=%dm;ROAD=%s;ETA=%s",
-                    fix.getLatitude(), fix.getLongitude(), speed, heading, fix.hasAccuracy() ? Math.round(fix.getAccuracy()) : -1,
-                    step.direction, step.maneuver, Math.max(0, Math.round(distance)), sanitize(road, 28), etaLabel(eta));
-            sendNav(payload);
+            double remain = estimateRemainingMeters(distance);
+            StringBuilder payload = new StringBuilder(String.format(Locale.US,
+                    "NAV=ON;LAT=%.6f;LON=%.6f;SPD=%d;HDG=%d;ACC=%d;DIR=%s;MANEUVER=%s;DIST=%dm;ROAD=%s;ETA=%s;REMAIN=%dm;ARRIVE=%s",
+                    fix.getLatitude(), fix.getLongitude(), speed, heading,
+                    fix.hasAccuracy() ? Math.round(fix.getAccuracy()) : -1,
+                    directionKey(guidance), guidance.maneuver,
+                    Math.max(0, Math.round(distance)), sanitize(shortenRoad(road), 28),
+                    etaLabel(eta), Math.max(0, Math.round(remain)), arrivalClock(eta)));
+            // Chip for the manoeuvre after the upcoming one, only when it follows
+            // within 1 km (next.distance is the length of the upcoming segment).
+            if (afterNext != null && next != null && next.distance > 0 && next.distance <= 1000) {
+                payload.append(String.format(Locale.US, ";NEXT=%s;NEXTDIST=%dm",
+                        afterNext.maneuver, Math.round(next.distance)));
+            }
+            sendNav(payload.toString());
         }
         if (map != null && (force || fix.hasBearing())) {
-            map.animateCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder()
-                    .target(new LatLng(fix.getLatitude(), fix.getLongitude())).zoom(16)
-                    .bearing(fix.hasBearing() ? fix.getBearing() : 0).tilt(35).build()));
+            double bearing = fix.hasBearing() && fix.hasSpeed() && fix.getSpeed() > 1
+                    ? fix.getBearing() : map.getCameraPosition().bearing;
+            // Top padding puts the puck in the lower third of the square snapshot
+            // (about y=158 of 240), leaving the road ahead visible under the banner.
+            double topPadding = mapView.getWidth() * 0.32;
+            map.animateCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(
+                    new CameraPosition.Builder()
+                            .target(new LatLng(fix.getLatitude(), fix.getLongitude()))
+                            .zoom(zoomForSpeed(fix))
+                            .bearing(bearing).tilt(35)
+                            .padding(0, topPadding, 0, 0)
+                            .build()));
         }
+    }
+
+    private double zoomForSpeed(Location fix) {
+        float kmh = fix.hasSpeed() ? fix.getSpeed() * 3.6f : 0f;
+        if (kmh < 10) return 17.5;
+        if (kmh < 30) return 17.0;
+        if (kmh < 50) return 16.5;
+        if (kmh < 80) return 16.0;
+        return 15.5;
+    }
+
+    private String directionKey(Step guidance) {
+        if (guidance.maneuver.contains("UTURN")) return "UTURN";
+        if (guidance.maneuver.contains("LEFT")) return "LEFT";
+        if (guidance.maneuver.contains("RIGHT")) return "RIGHT";
+        return "STRAIGHT";
+    }
+
+    private String shortenRoad(String road) {
+        if (road.startsWith("Jalan ")) return "Jl. " + road.substring(6);
+        return road;
     }
 
     private long estimateRemainingSeconds(double currentStepDistance) {
@@ -251,12 +349,32 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
         for (int i = activeStep + 1; i < steps.size(); i++) total += steps.get(i).duration;
         return Math.max(0, Math.round(total));
     }
-    private String distanceLabel(double meters) { return meters >= 1000 ? String.format(Locale.getDefault(), "%.1f km", meters / 1000) : Math.round(meters) + " m"; }
+
+    private double estimateRemainingMeters(double currentStepDistance) {
+        double total = Math.max(0, currentStepDistance);
+        for (int i = activeStep + 1; i < steps.size(); i++) total += steps.get(i).distance;
+        return total;
+    }
+
+    private String arrivalClock(long etaSeconds) {
+        return new SimpleDateFormat("HH.mm", Locale.US)
+                .format(new Date(System.currentTimeMillis() + etaSeconds * 1000L));
+    }
+
+    private String distanceLabel(double meters) {
+        if (meters >= 1000) return String.format(Locale.getDefault(), "%.1f km", meters / 1000);
+        return Math.round(meters / 10.0) * 10 + " m";
+    }
+
     private String etaLabel(long seconds) {
         long minutes = Math.max(0, Math.round(seconds / 60.0));
         return minutes >= 60 ? (minutes / 60) + "j " + (minutes % 60) + "m" : minutes + "m";
     }
-    private String sanitize(String value, int max) { return value.replace(';', ' ').replace('|', ' ').replace(',', ' ').replace('\n', ' ').substring(0, Math.min(max, value.length())).trim(); }
+
+    private String sanitize(String value, int max) {
+        String clean = value.replace(';', ' ').replace('|', ' ').replace(',', ' ').replace('\n', ' ').trim();
+        return clean.substring(0, Math.min(max, clean.length())).trim();
+    }
 
     private void sendNav(String payload) {
         Intent intent = new Intent(this, CockpitBleService.class).setAction(CockpitBleService.ACTION_SEND_NAV).putExtra(CockpitBleService.EXTRA_PAYLOAD, payload);
@@ -265,7 +383,7 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
 
     /** Send only a MapLibre-rendered map tile view, never the phone display or app UI. */
     private void requestMapFrame() {
-        if (!navigating || !activityVisible || map == null || mapFrameInProgress || System.currentTimeMillis() - lastMapFrameAt < 10_000L) return;
+        if (!navigating || !activityVisible || map == null || mapFrameInProgress || System.currentTimeMillis() - lastMapFrameAt < 2_500L) return;
         mapFrameInProgress = true;
         lastMapFrameAt = System.currentTimeMillis();
         map.snapshot(bitmap -> {
@@ -278,14 +396,22 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
                 Canvas canvas = new Canvas(square);
                 canvas.drawBitmap(bitmap, new Rect(left, top, left + side, top + side), new Rect(0, 0, 240, 240), null);
                 Paint attribution = new Paint(Paint.ANTI_ALIAS_FLAG);
-                attribution.setTextSize(7f); attribution.setColor(Color.WHITE); attribution.setShadowLayer(1.5f, 0, 0, Color.BLACK);
-                canvas.drawText("© OpenStreetMap", 4, 10, attribution);
-                ByteArrayOutputStream output = new ByteArrayOutputStream();
-                square.compress(Bitmap.CompressFormat.JPEG, 48, output);
+                attribution.setTextSize(7f); attribution.setColor(Color.rgb(95, 99, 104));
+                attribution.setShadowLayer(1.5f, 0, 0, Color.WHITE);
+                attribution.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText("\u00a9 OpenStreetMap", 234, 194, attribution);
+                // Prefer a crisp frame, but step quality down instead of dropping
+                // the frame entirely when it would exceed the BLE budget.
+                byte[] jpeg = null;
+                for (int quality : new int[]{72, 58, 44, 32}) {
+                    ByteArrayOutputStream output = new ByteArrayOutputStream();
+                    square.compress(Bitmap.CompressFormat.JPEG, quality, output);
+                    jpeg = output.toByteArray();
+                    if (jpeg.length <= 28 * 1024) break;
+                }
                 square.recycle();
                 if (bitmap != square && !bitmap.isRecycled()) bitmap.recycle();
-                byte[] jpeg = output.toByteArray();
-                if (jpeg.length <= 28 * 1024) {
+                if (jpeg != null && jpeg.length <= 28 * 1024) {
                     Intent upload = new Intent(this, CockpitBleService.class).setAction(CockpitBleService.ACTION_UPLOAD_MAP_FRAME)
                             .putExtra(CockpitBleService.EXTRA_IMAGE, jpeg);
                     try { startService(upload); } catch (RuntimeException ignored) { }
@@ -296,12 +422,18 @@ public final class NavigationActivity extends Activity implements OnMapReadyCall
 
     private void stopNavigation() {
         navigating = false; mainHandler.removeCallbacks(mapFrameTicker); steps.clear(); sendNav("NAV=OFF");
+        if (map != null && current != null) {
+            map.animateCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(
+                    new CameraPosition.Builder()
+                            .target(new LatLng(current.getLatitude(), current.getLongitude()))
+                            .zoom(15).bearing(0).tilt(0).padding(0, 0, 0, 0).build()));
+        }
         startButton.setText("Pilih tujuan di peta"); instruction.setText("Navigasi dihentikan");
     }
 
     private void toast(String text) { Toast.makeText(this, text, Toast.LENGTH_SHORT).show(); }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) { super.onRequestPermissionsResult(request, permissions, results); if (request == 71 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startLocation(); }
-    @Override protected void onStart() { super.onStart(); activityVisible = true; mapView.onStart(); startLocation(); if (navigating) mainHandler.postDelayed(mapFrameTicker, 1500L); }
+    @Override protected void onStart() { super.onStart(); activityVisible = true; mapView.onStart(); startLocation(); if (navigating) mainHandler.postDelayed(mapFrameTicker, 1200L); }
     @Override protected void onResume() { super.onResume(); mapView.onResume(); }
     @Override protected void onPause() { mapView.onPause(); super.onPause(); }
     @Override protected void onStop() { activityVisible = false; mainHandler.removeCallbacks(mapFrameTicker); if (locations != null) locations.removeUpdates(this); mapView.onStop(); super.onStop(); }
