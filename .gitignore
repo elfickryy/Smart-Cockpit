@@ -1,0 +1,14 @@
+# Android / Gradle generated files
+**/.gradle/
+**/build/
+**/local.properties
+**/.idea/
+**/*.iml
+Android_App/APK/*.apk
+
+# Local editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
