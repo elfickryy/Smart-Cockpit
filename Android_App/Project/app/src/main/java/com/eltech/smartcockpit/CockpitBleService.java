@@ -27,7 +27,8 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
+import java.util.Iterator;
+import java.util.LinkedList;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -52,7 +53,7 @@ public class CockpitBleService extends Service {
     private static final long STATUS_INTERVAL_MS = 30_000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ArrayDeque<PendingGattOperation> writeQueue = new ArrayDeque<>();
+    private final LinkedList<PendingGattOperation> writeQueue = new LinkedList<>();
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic statusCharacteristic;
     private BluetoothGattCharacteristic navigationCharacteristic;
@@ -311,7 +312,24 @@ public class CockpitBleService extends Service {
                 publishState("Data belum dikirim: BLE belum tersambung");
                 return;
             }
-            writeQueue.addLast(new PendingGattOperation(characteristicId, bytes, false, false));
+            PendingGattOperation operation = new PendingGattOperation(characteristicId, bytes, false, false);
+            if (Protocol.NAVIGATION.equals(characteristicId)) {
+                // Guidance must not wait behind ~100 map-frame chunks, and only the
+                // newest guidance payload matters. The queue head may be the write
+                // already in flight, so keep it and insert right behind it.
+                PendingGattOperation inFlight = writeInFlight ? writeQueue.peekFirst() : null;
+                Iterator<PendingGattOperation> iterator = writeQueue.iterator();
+                while (iterator.hasNext()) {
+                    PendingGattOperation queued = iterator.next();
+                    if (queued != inFlight && Protocol.NAVIGATION.equals(queued.characteristicId)) {
+                        iterator.remove();
+                    }
+                }
+                if (inFlight != null && !writeQueue.isEmpty()) writeQueue.add(1, operation);
+                else writeQueue.addFirst(operation);
+            } else {
+                writeQueue.addLast(operation);
+            }
             pumpWrites();
         });
     }
@@ -333,6 +351,11 @@ public class CockpitBleService extends Service {
                 publishState("Sambungkan BLE sebelum upload wallpaper");
                 return;
             }
+            if (mapFrame) {
+                for (PendingGattOperation queued : writeQueue) {
+                    if (queued.mapFrame) return; // previous frame still sending; drop this stale one
+                }
+            }
             if (wallpaperTransferCharacteristic == null) {
                 publishState("Firmware ESP belum mendukung upload wallpaper BLE; update firmware dulu");
                 return;
@@ -351,7 +374,7 @@ public class CockpitBleService extends Service {
                     (byte) (image.length >>> 16),
                     (byte) (image.length >>> 24)
             };
-            writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER, start, false, false));
+            writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER, start, false, false, mapFrame));
             int offset = 0;
             int sequence = 0;
             while (offset < image.length) {
@@ -361,13 +384,13 @@ public class CockpitBleService extends Service {
                 packet[1] = (byte) sequence;
                 packet[2] = (byte) (sequence >>> 8);
                 System.arraycopy(image, offset, packet, 3, count);
-                writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER, packet, false, true));
+                writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER, packet, false, true, mapFrame));
                 offset += count;
                 sequence++;
             }
             writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER,
-                    new byte[] { mapFrame ? Protocol.MAP_FRAME_END : Protocol.WALLPAPER_END }, false, false));
-            writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER, new byte[0], true, false));
+                    new byte[] { mapFrame ? Protocol.MAP_FRAME_END : Protocol.WALLPAPER_END }, false, false, mapFrame));
+            writeQueue.addLast(new PendingGattOperation(Protocol.WALLPAPER_TRANSFER, new byte[0], true, false, mapFrame));
             publishState((mapFrame ? "Mengirim peta OSM ke ESP32 (" : "Mulai upload wallpaper (") + image.length + " byte)…");
             pumpWrites();
         });
@@ -532,11 +555,16 @@ public class CockpitBleService extends Service {
         final byte[] value;
         final boolean read;
         final boolean wallpaperChunk;
+        final boolean mapFrame;
         PendingGattOperation(UUID characteristicId, byte[] value, boolean read, boolean wallpaperChunk) {
+            this(characteristicId, value, read, wallpaperChunk, false);
+        }
+        PendingGattOperation(UUID characteristicId, byte[] value, boolean read, boolean wallpaperChunk, boolean mapFrame) {
             this.characteristicId = characteristicId;
             this.value = value;
             this.read = read;
             this.wallpaperChunk = wallpaperChunk;
+            this.mapFrame = mapFrame;
         }
     }
 }
